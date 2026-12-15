@@ -133,7 +133,9 @@ def travas(ctx, est):
     return decidir_travas(est.slots, est.abertos, futuro, ctx.posicoes, cands,
                           mover=bool(lk.get("mover_slot", True)), esperar=True,
                           ganho_espera=float(lk.get("ganho_minimo_espera", 0.5)),
-                          ganho_mover=float(lk.get("ganho_minimo_mover", 1.0)))
+                          ganho_mover=float(lk.get("ganho_minimo_mover", 1.0)),
+                          bloqueados={i for i in est.abertos if est.atual[i]
+                                      and est.em_andamento(est.atual[i], ctx.agora)})
 
 
 def quem_ocupa(ctx, est, decs) -> dict[str, tuple[str, float]]:

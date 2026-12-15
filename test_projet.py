@@ -143,6 +143,56 @@ def test_trava_no_slot_que_menos_custa():
     assert fixo.j == 1 and not fixo.mover
 
 
+def test_nunca_trava_no_util_com_slot_restrito_aberto():
+    """Nada travado, armador no UTIL: trava no PG/G, nunca no UTIL, mesmo
+    quando a conta gulosa acha os dois parecidos (bug de 15/12/2026)."""
+    import random
+    slots = ["PG", "SG", "G", "SF", "PF", "F", "C", "UTIL"]
+    rng = random.Random(1)
+    POS = ["PG", "SG", "SF", "PF", "C"]
+    for _ in range(60):
+        pos = {f"p{k}": list({rng.choice(POS), rng.choice(POS)}) for k in range(1, 13)}
+        pos["a"] = ["PG"]
+        fut = {p: [_o(p, d, rng.uniform(15, 45)) for d in sorted(rng.sample(range(1, 7), 2))]
+               for p in pos if p != "a"}
+        t = decidir_travas(slots, list(range(8)), fut, lambda p: pos[p], [(7, "a", 60.0)])[0]
+        assert t.travar and slots[t.j] == "PG"
+
+
+def test_slot_flexivel_nunca_ganha_do_restrito_em_qualquer_posicao():
+    """A regra vale pra toda posicao: F x PF, F x SF, G x SG, UTIL x C..."""
+    import random
+    slots = ["PG", "SG", "G", "SF", "PF", "F", "C", "UTIL"]
+    rng = random.Random(3)
+    POS = ["PG", "SG", "SF", "PF", "C"]
+    for cur, pp, certo in [(5, "PF", "PF"), (5, "SF", "SF"), (2, "SG", "SG"),
+                           (2, "PG", "PG"), (7, "C", "C"), (7, "PF", "PF")]:
+        for _ in range(25):
+            pos = {f"p{k}": list({rng.choice(POS), rng.choice(POS)}) for k in range(12)}
+            pos["a"] = [pp]
+            fut = {p: [_o(p, d, rng.uniform(15, 45)) for d in sorted(rng.sample(range(1, 7), 2))]
+                   for p in pos if p != "a"}
+            t = decidir_travas(slots, list(range(8)), fut, lambda p: pos[p], [(cur, "a", 60.0)])[0]
+            assert slots[t.j] == certo
+
+
+def test_sf_pf_vai_pro_slot_que_o_resto_nao_precisa():
+    """SF/PF no UTIL, banco cheio de SF e nenhum PF: trava no PF."""
+    slots = ["PG", "SG", "G", "SF", "PF", "F", "C", "UTIL"]
+    pos = {"a": ["SF", "PF"], "s1": ["SF"], "s2": ["SF"], "s3": ["SF"], "c": ["C"], "g": ["PG"]}
+    fut = {p: [_o(p, 2, 25), _o(p, 4, 25)] for p in pos if p != "a"}
+    t = decidir_travas(slots, list(range(8)), fut, lambda p: pos[p], [(7, "a", 60.0)])[0]
+    assert t.travar and slots[t.j] == "PF"
+
+
+def test_nao_move_pro_slot_de_quem_esta_em_quadra():
+    pos = {"c": ["C"], "g": ["PG"]}
+    fut = {"c": [_o("c", 5, 20)], "g": [_o("g", 3, 25)]}
+    t = decidir_travas(["C", "UTIL"], [0, 1], fut, lambda p: pos[p], [(1, "c", 30.0)],
+                       bloqueados={0})[0]
+    assert t.j == 1 and not t.mover
+
+
 def _cenario_espera():
     """A fez o placar no G e so joga de novo sabado. B (variancia alta) joga
     amanha no UTIL; C joga qua e qui. Se B explodir e fechar o UTIL, o G

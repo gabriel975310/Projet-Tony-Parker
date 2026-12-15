@@ -49,7 +49,21 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from math import erf, exp, pi, sqrt
 
-from lineup import cabe, flexibilidade, otimizar
+from lineup import ELEGIVEIS, cabe, flexibilidade, otimizar
+
+
+def sem_dominados(slots, js) -> list[int]:
+    """Os slots de `js` que nao tem outro em `js` mais restrito que eles.
+
+    Se o jogador cabe no G e no UTIL, os dois abertos, travar no UTIL nunca
+    e melhor: qualquer escalacao do resto da semana que usa o G aberto
+    tambem funciona com o UTIL aberto no lugar. A conta do plano e gulosa e
+    as vezes erra essa comparacao por ruido (~10% dos pares num teste com
+    elencos sorteados); a regra e exata, entao vale antes da conta.
+    """
+    return [j for j in js
+            if not any(ELEGIVEIS.get(slots[k], set()) < ELEGIVEIS.get(slots[j], set())
+                       for k in js)]
 
 
 def _phi(z: float) -> float:
@@ -304,7 +318,8 @@ class Trava:
 def decidir_travas(slots, abertos, futuro: dict[str, list[Opcao]], posicoes,
                    candidatos: list[tuple[int, str, float]], mover: bool = True,
                    esperar: bool = False, ganho_espera: float = 0.5,
-                   ganho_mover: float = 1.0, n_sim: int = 200) -> list[Trava]:
+                   ganho_mover: float = 1.0, n_sim: int = 200,
+                   bloqueados=()) -> list[Trava]:
     """Decide cada (slot, jogador, placar) que pode ser travado agora.
 
     Varios na mesma noite interagem: travar o primeiro fecha um slot e muda
@@ -314,9 +329,12 @@ def decidir_travas(slots, abertos, futuro: dict[str, list[Opcao]], posicoes,
     aberto em que ele cabe, nao so onde esta: o melhor e o de MENOR limiar,
     o que o resto da semana menos sente (o C, se sobra pivo; o UTIL, se
     ninguem mais precisa dele). Slot de outro candidato da noite fica fora.
-    So muda de slot se ganhar `ganho_mover`: a escalacao do dia ja poe cada
-    um no slot certo, e diferenca menor e ruido do plano (backtest 2025:
-    escolher o slot sem margem nao rendeu nada).
+    Entre slots comparaveis a regra e exata: cabendo no G (ou PG, C...)
+    aberto, nunca trava no UTIL — o UTIL aceita tudo que o G aceita.
+    Fora disso (G x F, por exemplo), so muda de slot se ganhar `ganho_mover`:
+    diferenca menor e ruido do plano (backtest 2025: escolher o slot sem
+    margem nao rendeu nada). `bloqueados` sao slots cujo ocupante esta em
+    quadra: nao da pra tirar ele de la.
 
     SEGURAR. Com `esperar`, quem ja passou do limiar pode esperar: o placar
     vale ate o proximo jogo dele, e jogos de outros antes disso podem mudar
@@ -332,18 +350,24 @@ def decidir_travas(slots, abertos, futuro: dict[str, list[Opcao]], posicoes,
     pend = list(candidatos)
     out: list[Trava] = []
 
+    bloqueados = set(bloqueados or ())
+
     def destinos(i, pid, ab, ocupados):
-        return [j for j in ab if j == i or (mover and j not in ocupados
+        return [j for j in ab if j == i or (mover and j not in ocupados and j not in bloqueados
                                             and cabe(posicoes(pid), slots[j]))]
 
     while pend:
         avals = []
         for (i, pid, pts) in pend:
             ocupados = {c[0] for c in pend if c[1] != pid}
-            lims = {j: pl.limiar(ab, j, pid, fora) for j in destinos(i, pid, ab, ocupados)}
+            ds = destinos(i, pid, ab, ocupados)
+            # slot mais flexivel que outro aberto onde ele cabe nunca e o certo
+            # (o UTIL com o G aberto): sai antes da conta, sem margem de ruido
+            alvo = sem_dominados(slots, ds)
+            lims = {j: pl.limiar(ab, j, pid, fora) for j in set(alvo) | {i}}
             # empate fica onde esta: mover e um passo a mais no app
-            j = min(lims, key=lambda x: (round(lims[x], 2), x != i))
-            if lims[i] - lims[j] < ganho_mover:
+            j = min(alvo, key=lambda x: (round(lims[x], 2), x != i))
+            if i in alvo and lims[i] - lims[j] < ganho_mover:
                 j = i
             avals.append((pts - lims[j], i, pid, pts, j, lims[j], lims[i]))
         avals.sort(key=lambda a: -a[0])
@@ -412,8 +436,10 @@ def simular_espera(slots, abertos, i: int, pid: str, pts: float,
             pl = Planejador(slots, ops, posicoes)
             abi = sorted(set(ab) | {i})
             solta = pl.plano(abi, fo).valor
+            js = [j for j in abi if j == i or (mover and cabe(posicoes(pid), slots[j]))]
+            js = sorted(set(sem_dominados(slots, js)) | {i})
             trava = {j: pts + pl.plano([x for x in abi if x != j], fo | {pid}).valor
-                     for j in abi if j == i or (mover and cabe(posicoes(pid), slots[j]))}
+                     for j in js}
             melhor = max(trava.values())
             memo_dec[(k, ab, fo)] = (max(solta, melhor) - trava[i], melhor >= solta)
         return memo_dec[(k, ab, fo)]
