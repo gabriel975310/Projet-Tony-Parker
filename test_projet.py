@@ -159,6 +159,32 @@ def test_nunca_trava_no_util_com_slot_restrito_aberto():
         assert t.travar and slots[t.j] == "PG"
 
 
+def test_slot_flexivel_nunca_ganha_do_restrito_em_qualquer_posicao():
+    """A regra vale pra toda posicao: F x PF, F x SF, G x SG, UTIL x C..."""
+    import random
+    slots = ["PG", "SG", "G", "SF", "PF", "F", "C", "UTIL"]
+    rng = random.Random(3)
+    POS = ["PG", "SG", "SF", "PF", "C"]
+    for cur, pp, certo in [(5, "PF", "PF"), (5, "SF", "SF"), (2, "SG", "SG"),
+                           (2, "PG", "PG"), (7, "C", "C"), (7, "PF", "PF")]:
+        for _ in range(25):
+            pos = {f"p{k}": list({rng.choice(POS), rng.choice(POS)}) for k in range(12)}
+            pos["a"] = [pp]
+            fut = {p: [_o(p, d, rng.uniform(15, 45)) for d in sorted(rng.sample(range(1, 7), 2))]
+                   for p in pos if p != "a"}
+            t = decidir_travas(slots, list(range(8)), fut, lambda p: pos[p], [(cur, "a", 60.0)])[0]
+            assert slots[t.j] == certo
+
+
+def test_sf_pf_vai_pro_slot_que_o_resto_nao_precisa():
+    """SF/PF no UTIL, banco cheio de SF e nenhum PF: trava no PF."""
+    slots = ["PG", "SG", "G", "SF", "PF", "F", "C", "UTIL"]
+    pos = {"a": ["SF", "PF"], "s1": ["SF"], "s2": ["SF"], "s3": ["SF"], "c": ["C"], "g": ["PG"]}
+    fut = {p: [_o(p, 2, 25), _o(p, 4, 25)] for p in pos if p != "a"}
+    t = decidir_travas(slots, list(range(8)), fut, lambda p: pos[p], [(7, "a", 60.0)])[0]
+    assert t.travar and slots[t.j] == "PF"
+
+
 def test_nao_move_pro_slot_de_quem_esta_em_quadra():
     pos = {"c": ["C"], "g": ["PG"]}
     fut = {"c": [_o("c", 5, 20)], "g": [_o("g", 3, 25)]}
