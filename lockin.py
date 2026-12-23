@@ -52,6 +52,12 @@ from math import erf, exp, pi, sqrt
 from lineup import ELEGIVEIS, cabe, flexibilidade, otimizar
 
 
+def mais_restrito(a: str, b: str) -> bool:
+    """O slot `a` aceita menos gente que o `b`, e o `b` aceita tudo que o `a`
+    aceita (PF e F, G e UTIL). C e PF nao se comparam."""
+    return ELEGIVEIS.get(a, set()) < ELEGIVEIS.get(b, set())
+
+
 def sem_dominados(slots, js) -> list[int]:
     """Os slots de `js` que nao tem outro em `js` mais restrito que eles.
 
@@ -62,8 +68,7 @@ def sem_dominados(slots, js) -> list[int]:
     elencos sorteados); a regra e exata, entao vale antes da conta.
     """
     return [j for j in js
-            if not any(ELEGIVEIS.get(slots[k], set()) < ELEGIVEIS.get(slots[j], set())
-                       for k in js)]
+            if not any(mais_restrito(slots[k], slots[j]) for k in js)]
 
 
 def _phi(z: float) -> float:
@@ -301,6 +306,7 @@ class Trava:
     segurar: bool = False
     espera: Espera | None = None
     parada: int | None = None           # segurado: slot onde fica (a escalacao escolhe)
+    dominado: bool = False              # o destino e so uma versao mais restrita do slot atual
 
     @property
     def margem(self) -> float:
@@ -315,6 +321,98 @@ class Trava:
         return self.j != self.i
 
 
+class Arranjo:
+    """Em quais slots ficam os que travam, todos juntos.
+
+    Mover um titular pro slot de outro titular da mesma noite e so uma troca
+    de lugar: os dois continuam escalados e os dois placares continuam
+    travaveis. Tratar esse slot como ocupado mandou travar o KAT no F com o
+    PF aberto (21/12/2026): no PF estava o Camara, que tinha jogado e passou.
+
+    `pend` sao os titulares da noite que ainda podem travar ({pid: slot}):
+    todos precisam continuar cabendo em algum slot aberto depois da troca.
+    """
+
+    def __init__(self, slots, abertos, pl: Planejador, posicoes, atual: dict[str, int],
+                 mover: bool = True, bloqueados=(), ganho_mover: float = 1.0):
+        self.slots, self.pl, self.posicoes, self.atual = slots, pl, posicoes, atual
+        self.abertos, self.mover, self.ganho_mover = sorted(abertos), mover, ganho_mover
+        self.livres = [j for j in self.abertos if j not in set(bloqueados or ())
+                       or j in atual.values()]
+        self._memo: dict = {}
+
+    def pode(self, pid: str) -> list[int]:
+        """Onde ele pode ficar. O slot em que ele esta vale sempre, mesmo que
+        o Sleeper tenha mudado a posicao dele depois."""
+        i = self.atual[pid]
+        if not self.mover:
+            return [i]
+        return [i] + [j for j in self.livres
+                      if j != i and cabe(self.posicoes(pid), self.slots[j])]
+
+    def prender(self, i: int) -> None:
+        """O slot de quem esta segurado: ninguem mais entra nele."""
+        self.livres = [j for j in self.livres if j != i]
+        self._memo.clear()
+
+    def _resto_cabe(self, fechados: frozenset, pend) -> bool:
+        dono: dict[int, str] = {}
+
+        def aumenta(p, vistos):
+            for j in self.pode(p):
+                if j in fechados or j in vistos:
+                    continue
+                vistos.add(j)
+                if j not in dono or aumenta(dono[j], vistos):
+                    dono[j] = p
+                    return True
+            return False
+        return all(aumenta(p, set()) for p in pend)
+
+    def melhor(self, pids: frozenset, fora: frozenset = frozenset()) -> tuple[dict[str, int], float]:
+        """({pid: slot}, valor do resto da semana) com `pids` travados.
+
+        Entre os conjuntos de slots possiveis, primeiro caem os dominados
+        (fecham o F podendo fechar o PF no lugar): regra exata. Entre os que
+        sobram ganha o que deixa a semana valendo mais, e cada mudanca de
+        slot tem que render `ganho_mover`: menos que isso e ruido do plano.
+        """
+        chave = (pids, fora)
+        if chave in self._memo:
+            return self._memo[chave]
+        # conjunto de slots -> (mudancas, quem fica onde), com menos mudancas
+        conj: dict[frozenset, tuple[int, dict[str, int]]] = {frozenset(): (0, {})}
+        for p in sorted(pids):
+            nxt: dict = {}
+            for fech, (mud, onde) in conj.items():
+                for j in self.pode(p):
+                    if j in fech:
+                        continue
+                    f2, m2 = fech | {j}, mud + (j != self.atual[p])
+                    if f2 not in nxt or m2 < nxt[f2][0]:
+                        nxt[f2] = (m2, {**onde, p: j})
+            conj = nxt
+        pend = [p for p in self.atual if p not in pids and p not in fora]
+        conj = {f: v for f, v in conj.items() if self._resto_cabe(f, pend)}
+
+        def dominado(f):
+            return any((f - {j}) | {k} in conj for j in f for k in self.livres
+                       if k not in f and mais_restrito(self.slots[k], self.slots[j]))
+        saem = fora | pids
+        aval = []
+        for f, (mud, onde) in conj.items():
+            if dominado(f):
+                continue
+            v = self.pl.plano([x for x in self.abertos if x not in f], saem).valor
+            # quem nao trava e tem que sair do lugar tambem da trabalho
+            tira = sum(self.atual[p] in f for p in pend)
+            aval.append((round(v - self.ganho_mover * mud, 2), -mud, -tira,
+                         tuple(-j for j in sorted(f)), v, onde))
+        r = max(aval, key=lambda a: a[:4])
+        self._memo[chave] = (r[5], r[4])
+        return self._memo[chave]
+
+
 def decidir_travas(slots, abertos, futuro: dict[str, list[Opcao]], posicoes,
                    candidatos: list[tuple[int, str, float]], mover: bool = True,
                    esperar: bool = False, ganho_espera: float = 0.5,
@@ -323,15 +421,14 @@ def decidir_travas(slots, abertos, futuro: dict[str, list[Opcao]], posicoes,
     """Decide cada (slot, jogador, placar) que pode ser travado agora.
 
     Varios na mesma noite interagem: travar o primeiro fecha um slot e muda
-    o limiar do segundo. Resolve em sequencia, sempre pela maior margem.
+    o limiar do segundo. Resolve em sequencia, sempre pela maior margem, e a
+    cada passo rearruma os slots de todos os que travam (`Arranjo`).
 
     EM QUAL SLOT. Com `mover`, o placar pode ser travado em qualquer slot
-    aberto em que ele cabe, nao so onde esta: o melhor e o de MENOR limiar,
-    o que o resto da semana menos sente (o C, se sobra pivo; o UTIL, se
-    ninguem mais precisa dele). Slot de outro candidato da noite fica fora.
-    Entre slots comparaveis a regra e exata: cabendo no G (ou PG, C...)
-    aberto, nunca trava no UTIL — o UTIL aceita tudo que o G aceita.
-    Fora disso (G x F, por exemplo), so muda de slot se ganhar `ganho_mover`:
+    aberto em que ele cabe, inclusive o de outro titular da noite (os dois
+    trocam de lugar). Entre slots comparaveis a regra e exata: cabendo no PF
+    aberto, nunca trava no F nem no UTIL, que aceitam tudo que o PF aceita.
+    Fora disso (C x PF, por exemplo), so muda se ganhar `ganho_mover`:
     diferenca menor e ruido do plano (backtest 2025: escolher o slot sem
     margem nao rendeu nada). `bloqueados` sao slots cujo ocupante esta em
     quadra: nao da pra tirar ele de la.
@@ -344,53 +441,98 @@ def decidir_travas(slots, abertos, futuro: dict[str, list[Opcao]], posicoes,
     `ganho_espera`, segura e decide depois. Abaixo do limiar nao segura:
     parar o slot como rede de seguranca perdeu no backtest de 2025.
     """
+    if not candidatos:
+        return []
     pl = Planejador(slots, futuro, posicoes)
-    ab = list(abertos)
-    fora: frozenset = frozenset()
-    pend = list(candidatos)
-    out: list[Trava] = []
-
-    bloqueados = set(bloqueados or ())
-
-    def destinos(i, pid, ab, ocupados):
-        return [j for j in ab if j == i or (mover and j not in ocupados and j not in bloqueados
-                                            and cabe(posicoes(pid), slots[j]))]
-
+    pts = {pid: x for _, pid, x in candidatos}
+    arr = Arranjo(slots, abertos, pl, posicoes, {pid: i for i, pid, _ in candidatos},
+                  mover, bloqueados, ganho_mover)
+    pend = [pid for _, pid, _ in candidatos]
+    travam: frozenset = frozenset()
+    limiar: dict[str, float] = {}
+    ordem: list[str] = []
     while pend:
-        avals = []
-        for (i, pid, pts) in pend:
-            ocupados = {c[0] for c in pend if c[1] != pid}
-            ds = destinos(i, pid, ab, ocupados)
-            # slot mais flexivel que outro aberto onde ele cabe nunca e o certo
-            # (o UTIL com o G aberto): sai antes da conta, sem margem de ruido
-            alvo = sem_dominados(slots, ds)
-            lims = {j: pl.limiar(ab, j, pid, fora) for j in set(alvo) | {i}}
-            # empate fica onde esta: mover e um passo a mais no app
-            j = min(alvo, key=lambda x: (round(lims[x], 2), x != i))
-            if i in alvo and lims[i] - lims[j] < ganho_mover:
-                j = i
-            avals.append((pts - lims[j], i, pid, pts, j, lims[j], lims[i]))
-        avals.sort(key=lambda a: -a[0])
-        m, i, pid, pts, j, lim, lim_i = avals[0]
-        out.append(Trava(i, slots[i], pid, pts, lim, m >= 0,
-                         destino=j if j != i else None, limiar_atual=lim_i))
-        pend = [c for c in pend if c[1] != pid]
-        if m >= 0:
-            ab = [x for x in ab if x != j]
-            fora = fora | {pid}
+        base = arr.melhor(travam)[1]
+        lims = {p: base - arr.melhor(travam | {p})[1] for p in pend}
+        p = max(pend, key=lambda x: pts[x] - lims[x])
+        limiar[p] = lims[p]
+        ordem.append(p)
+        pend.remove(p)
+        if pts[p] >= lims[p]:
+            travam = travam | {p}
+
+    onde = arr.melhor(travam)[0]
+    out = {p: Trava(arr.atual[p], slots[arr.atual[p]], p, pts[p], limiar[p], p in travam,
+                    limiar_atual=limiar[p])
+           for p in ordem}
 
     if esperar:
-        for t in out:
+        for p in ordem:
+            t = out[p]
             if not t.travar:
                 continue
             # o resto da noite como decidido; so este volta pra mesa
-            esp = simular_espera(slots, sorted(set(ab) | {t.j}), t.i, t.pid, t.pontos,
-                                 futuro, posicoes, fora - {t.pid}, mover, n_sim)
+            outros = travam - {p}
+            ocup = {onde[q] for q in outros}
+            ab = [x for x in abertos if x not in ocup]
+            if t.i not in ab:
+                continue          # o slot dele vai pra outro: tem que mover ja
+            esp = simular_espera(slots, ab, t.i, p, t.pontos, futuro, posicoes, outros,
+                                 mover, n_sim)
             t.espera = esp
             # relativo a travar ja onde ele esta; mover agora ja ganharia isto
-            mover_ja = t.limiar_atual - t.limiar
+            mover_ja = (pl.plano([x for x in ab if x != onde[p]], travam).valor
+                        - pl.plano([x for x in ab if x != t.i], travam).valor)
             if esp.ate is not None and esp.ganho > mover_ja + ganho_espera:
                 t.travar, t.segurar = False, True
+                travam = outros
+                arr.prender(t.i)
+                onde = arr.melhor(travam)[0]
+
+    # os numeros da mensagem, com todo mundo ja no slot final
+    fech = {onde[q] for q in travam}
+    ab = [x for x in abertos if x not in fech]
+    for p in travam:
+        t, j = out[p], onde[p]
+        t.destino = j if j != t.i else None
+        aberto = pl.plano(ab + [j], travam - {p}).valor
+        t.limiar = aberto - pl.plano(ab, travam).valor
+        t.limiar_atual = t.limiar
+        if t.mover:
+            # None: o slot onde ele esta fica com outro que trava
+            t.limiar_atual = (None if t.i in fech else aberto
+                              - pl.plano([x for x in ab + [j] if x != t.i], travam).valor)
+            t.dominado = mais_restrito(slots[j], slots[t.i])
+    return [out[p] for p in ordem]
+
+
+def depois_das_travas(slots, abertos, atual: list[str | None], decs, posicoes,
+                      bloqueados=()) -> list[str | None]:
+    """A escalacao com quem trava ja no slot em que trava. Quem estava la vai
+    pro lugar que sobrou (a troca de lugar da mensagem), mexendo em quem for
+    preciso; sem slot em que caiba, vai pro banco (None em todo lugar)."""
+    out = list(atual)
+    travam = {t.pid: t.j for t in decs if t.travar}
+    desloc = [out[j] for p, j in travam.items() if out[j] and out[j] not in travam]
+    for i, p in enumerate(out):
+        if p in travam or p in desloc:
+            out[i] = None
+    for p, j in travam.items():
+        out[j] = p
+    livres = [j for j in abertos if j not in travam.values() and j not in set(bloqueados or ())]
+
+    def poe(p, vistos):
+        ops = [j for j in livres if j not in vistos and cabe(posicoes(p), slots[j])]
+        for j in sorted(ops, key=lambda j: out[j] is not None):
+            vistos.add(j)
+            if out[j] is None or poe(out[j], vistos):
+                out[j] = p
+                return True
+        return False
+    # quem jogou (e pode mudar de ideia) tem preferencia sobre quem nao jogou
+    da_noite = {t.pid for t in decs}
+    for p in sorted(desloc, key=lambda p: p not in da_noite):
+        poe(p, set())
     return out
 
 

@@ -44,8 +44,9 @@ from datetime import date, timedelta
 from agenda import DURACAO, ET
 from clients import CACHE, esc
 from lineup import cabe, diff
-from lockin import (Planejador, chance_superar, chance_troca, decidir_travas, e_excesso,
-                    escalar_dia, p_acima, projecao_ao_vivo, valor_bilhetes)
+from lockin import (Planejador, chance_superar, chance_troca, decidir_travas,
+                    depois_das_travas, e_excesso, escalar_dia, mais_restrito, p_acima,
+                    projecao_ao_vivo, valor_bilhetes)
 from contexte import base_parser, build, ja_avisado, marcar_avisado, run_for_each_league
 import enquete
 from report import bloco, n, rodape, secao, titulo
@@ -134,8 +135,36 @@ def travas(ctx, est):
                           mover=bool(lk.get("mover_slot", True)), esperar=True,
                           ganho_espera=float(lk.get("ganho_minimo_espera", 0.5)),
                           ganho_mover=float(lk.get("ganho_minimo_mover", 1.0)),
-                          bloqueados={i for i in est.abertos if est.atual[i]
-                                      and est.em_andamento(est.atual[i], ctx.agora)})
+                          bloqueados=em_quadra(ctx, est))
+
+
+def em_quadra(ctx, est) -> set[int]:
+    """Slots abertos cujo ocupante esta jogando agora: ninguem mexe neles."""
+    return {i for i in est.abertos if est.atual[i]
+            and est.em_andamento(est.atual[i], ctx.agora)}
+
+
+def apos_travas(ctx, est, decs) -> list[str | None]:
+    """A escalacao do Sleeper com as trocas de lugar das travas ja feitas."""
+    return depois_das_travas(est.slots, est.abertos, est.atual, decs, ctx.posicoes,
+                             em_quadra(ctx, est))
+
+
+def prazo_trava(ctx, est, t):
+    """Ate quando da pra travar: o proximo jogo dele, ou antes, se o slot de
+    destino e de alguem que joga primeiro (em quadra ele nao sai de la)."""
+    quem = [t.pid] + ([est.atual[t.j]] if t.travar and t.mover and est.atual[t.j] else [])
+    return min((r[0].inicio for r in (est.restantes(p, ctx.agora) for p in quem) if r),
+               default=None)
+
+
+def sai_do_slot(ctx, est, a, decs, verbo: str = "tire") -> str:
+    """"tire Fulano", ou "mova Fulano pro PF e trave": quem ainda vai travar
+    noutro slot nao pode ir pro banco, senao o placar se perde."""
+    t = next((t for t in decs if t.pid == a and t.travar and t.mover), None)
+    if t:
+        return f"mova {esc(ctx.name(a))} pro <code>{est.slots[t.j]}</code> e trave ele lá"
+    return f"{verbo} {esc(ctx.name(a))}".strip()
 
 
 def quem_ocupa(ctx, est, decs) -> dict[str, tuple[str, float]]:
@@ -148,7 +177,9 @@ def quem_ocupa(ctx, est, decs) -> dict[str, tuple[str, float]]:
     jogador entra, com os proximos jogos dele: passar e esperar por ele
     tambem.
     """
-    fechados = {t.j for t in decs if t.travar} | {t.i for t in decs if t.segurar}
+    fechados = ({t.j for t in decs if t.travar}
+                | {t.i if t.parada is None else t.parada for t in decs if t.segurar})
+    depois = apos_travas(ctx, est, decs)
     fora = frozenset(t.pid for t in decs if t.travar or t.segurar)
     futuro = opcoes_futuras(ctx, est, est.elenco)
     pl = Planejador(est.slots, futuro, ctx.posicoes)
@@ -156,7 +187,8 @@ def quem_ocupa(ctx, est, decs) -> dict[str, tuple[str, float]]:
     for t in decs:
         if t.segurar:
             continue
-        slot = t.j if t.travar else t.i
+        # quem passa pode ter trocado de lugar com quem trava
+        slot = t.j if t.travar else depois.index(t.pid) if t.pid in depois else t.i
         ab = [x for x in est.abertos if x not in fechados or x == slot]
         grupo = pl.plano(ab, fora - {t.pid}).grupos.get(slot) or []
         nomes, ops = [], []
@@ -176,13 +208,21 @@ def linhas_travas(ctx, est, decs, ocupa: dict[str, tuple[str, float]] | None = N
     """TRAVE e SEGURE um por um (pedem acao no app); PASSE junto no fim,
     numa linha cada: passar e nao fazer nada."""
     L, passes = [], []
+    depois = apos_travas(ctx, est, decs)
+    vao = {t.pid for t in decs if t.travar}
+    # os que so trocam de lugar pra dar o slot a quem trava
+    desloc = [(p, depois.index(p) if p in depois else None) for i, p in enumerate(est.atual)
+              if p and p not in vao and depois[i] != p]
     for t in decs:
         nome = esc(ctx.name(t.pid))
         novo = "🆕 " if t.pid in novos else ""
         quem, chance = (ocupa or {}).get(t.pid) or ("", 0.0)
-        prox = est.restantes(t.pid, ctx.agora)
-        prazo = (f"até {dia_rel(ctx, prox[0].inicio)}, quando ele joga de novo" if prox
-                 else "até o fim da semana")
+        prox, lim_h = est.restantes(t.pid, ctx.agora), prazo_trava(ctx, est, t)
+        prazo = ("até o fim da semana" if lim_h is None
+                 else f"até {dia_rel(ctx, lim_h)}, quando ele joga de novo"
+                 if prox and prox[0].inicio == lim_h
+                 else f"até {dia_rel(ctx, lim_h)}, quando joga o {sobrenome(ctx.name(est.atual[t.j]))}, "
+                      f"que está no {est.slots[t.j]}")
         duvida = not t.segurar and abs(t.margem) < float((ctx.cfg.get("lock") or {}).get("margem_duvida", 1.5))
         destino = est.slots[t.j]
         if not t.segurar and not t.travar:
@@ -214,10 +254,21 @@ def linhas_travas(ctx, est, decs, ocupa: dict[str, tuple[str, float]] | None = N
             else:
                 L.append(f"      <i>esperar rende ~{n(t.limiar)}</i>")
             if t.mover:
-                L.append(f"      🧭 <i>mova do <code>{t.slot}</code> pro <code>{destino}</code> antes: "
-                         f"lá o resto da semana perde ~{n(t.limiar)}, no {t.slot} ~{n(t.limiar_atual)}</i>")
-                plano_b = ("trave no " + t.slot if t.pontos >= t.limiar_atual else "não trave")
-                L.append(f"      <i>(se o Sleeper não deixar mover, {plano_b})</i>")
+                L.append(f"      🧭 <b>antes, mova do <code>{t.slot}</code> pro "
+                         f"<code>{destino}</code></b>"
+                         + "".join(f" · {esc(ctx.name(p))} vai pro "
+                                   + (f"<code>{est.slots[k]}</code>" if k is not None else "banco")
+                                   for p, k in desloc))
+                desloc = []
+                if t.dominado:
+                    L.append(f"      <i>o {t.slot} aceita todo mundo que o {destino} aceita: "
+                             f"deixe o {t.slot} aberto</i>")
+                elif t.limiar_atual is not None:
+                    L.append(f"      <i>no {destino} o resto da semana perde ~{n(t.limiar)}, "
+                             f"no {t.slot} ~{n(t.limiar_atual)}</i>")
+                ruim = t.limiar_atual is not None and t.pontos < t.limiar_atual
+                L.append(f"      <i>(se o Sleeper não deixar mover, "
+                         f"{'não trave' if ruim else 'trave no ' + t.slot})</i>")
         L.append(f"      <i>⏰ {esc(prazo)}" + (" · 🪙 cara ou coroa" if duvida else "") + "</i>")
         L.append("")
     if passes:
@@ -249,7 +300,8 @@ def escalacao_hoje(ctx, est, decs):
     hoje = jogos_hoje(ctx, est, livres)
     futuro = opcoes_futuras(ctx, est, livres, so_depois_de_hoje=True)
     # quem acabou de travar ou esta segurado nao fica onde estava por inercia
-    atual = [None if p in novos else p for p in est.atual]
+    depois = apos_travas(ctx, est, decs)
+    atual = [None if p in novos else p for p in depois]
 
     remanejar = float((ctx.cfg.get("escalacao") or {}).get("ganho_minimo_remanejar", 2.0))
 
@@ -263,7 +315,7 @@ def escalacao_hoje(ctx, est, decs):
     e = escala(parados)
     _poe_parados(ctx, est, e, parados, travou)
     atual_val = valor_bilhetes(est.slots, abertos, congelados, hoje, futuro,
-                               ctx.posicoes, est.atual)
+                               ctx.posicoes, depois)
     # so interessa trocar slot aberto em que alguem de hoje entra ou sai, ou
     # estacionar um segurado
     seg = set(parados.values())
@@ -280,7 +332,7 @@ def estacionar(ctx, est, segura, base, congelados, escala) -> dict[int, str]:
     Segurado nao joga, mas ocupa um slot ate travar ou soltar. O melhor e o
     que a semana menos sente fechado: os bilhetes de hoje mais o plano do
     resto. Na hora de travar ele ainda pode ir pra outro slot. Empate fica
-    onde esta.
+    onde esta. Nunca no F com o PF livre pra ele (mesma regra exata da trava).
     """
     if not segura:
         return {}
@@ -290,6 +342,9 @@ def estacionar(ctx, est, segura, base, congelados, escala) -> dict[int, str]:
     melhor, chave = {}, None
     for combo in product(*opcoes):
         if len(set(combo)) < len(combo):
+            continue
+        if any(k not in combo and mais_restrito(est.slots[k], est.slots[h])
+               for h, ops in zip(combo, opcoes) for k in ops):
             continue
         parados = dict(zip(combo, (t.pid for t in segura)))
         v = escala(parados).valor_semana
@@ -321,10 +376,10 @@ def prazo_mudancas(mud, hoje):
     return min(prazos, default=None)
 
 
-def linhas_mudancas(ctx, mud, hoje, segurados=()) -> list[str]:
+def linhas_mudancas(ctx, est, mud, hoje, segurados=(), decs=()) -> list[str]:
     L = []
     for (i, slot, a, b) in mud:
-        sai = esc(ctx.name(a)) if a else "vazio"
+        sai = sai_do_slot(ctx, est, a, decs, "") if a else "vazio"
         if b:
             o = hoje.get(b)
             hora = (f" <i>{ctx.hora(o.inicio, '%H:%M')}</i>" if o
@@ -335,10 +390,10 @@ def linhas_mudancas(ctx, mud, hoje, segurados=()) -> list[str]:
     return L
 
 
-def linhas_lembrete(ctx, mud, hoje) -> list[str]:
+def linhas_lembrete(ctx, est, mud, hoje, decs=()) -> list[str]:
     L = secao("⏰", "Falta mexer no Sleeper", "a escalação ainda está como antes")
     for (i, slot, a, b) in mud:
-        sai = f"tire {esc(ctx.name(a))}, " if a else ""
+        sai = f"{sai_do_slot(ctx, est, a, decs)}, " if a else ""
         entra = f"ponha <b>{esc(ctx.name(b))}</b>" if b else "deixe vazio"
         L.append(f"      • <code>{slot}</code>: {sai}{entra} · "
                  f"<b>até {ctx.hora(prazo_mudancas([(i, slot, a, b)], hoje), '%H:%M')}</b>")
@@ -363,7 +418,7 @@ def linhas_plano_dia(ctx, est, e, mud, hoje, decs=(), titulo_txt="Escalação de
         ate = f"até {ctx.hora(prazo, '%H:%M')}" if prazo else "antes do jogo"
         L.append(f"🔄 <b>Mexa no Sleeper {ate}:</b>")
         for (i, slot, a, b) in mud:
-            sai = f"tire {esc(ctx.name(a))}, " if a else ""
+            sai = f"{sai_do_slot(ctx, est, a, decs)}, " if a else ""
             entra = f"ponha <b>{esc(ctx.name(b))}</b>" if b else "deixe vazio"
             L.append(f"      • <code>{slot}</code>: {sai}{entra}")
     else:
@@ -455,6 +510,7 @@ def substituicoes(ctx, est, decs, hoje, e, minimo: float) -> list[dict]:
     passa = {t.pid: t for t in decs if not t.travar and not t.segurar}
     trava = {t.j if t.travar else (t.i if t.parada is None else t.parada): t
              for t in decs if t.travar or t.segurar}
+    depois = apos_travas(ctx, est, decs)
     escalados = set(e.hoje.values()) | {p for p in est.atual if p}
     banco = sorted((p for p, o in hoje.items() if p not in escalados
                     and timedelta(0) < o.inicio - ctx.agora <= timedelta(minutes=JANELA_TROCA_MIN)),
@@ -469,7 +525,7 @@ def substituicoes(ctx, est, decs, hoje, e, minimo: float) -> list[dict]:
         for i in est.abertos:
             if not cabe(ctx.posicoes(b), est.slots[i]):
                 continue
-            a = est.atual[i]
+            a = depois[i]
             if i in trava:
                 t = trava[i]
                 opcoes.append({"i": i, "a": t.pid, "viavel": False,
@@ -689,11 +745,13 @@ def linhas_travados(ctx, est, decs=()) -> list[str]:
     dele depois da noite em que jogou."""
     L = [f"🔒 <code>{est.slots[i]}</code> {esc(ctx.name(p))} <b>{n(pts)}</b>"
          for i, (p, pts) in sorted(est.travados.items())]
-    trava = {t.pid for t in decs if t.travar}
+    trava = {t.pid: t for t in decs if t.travar}
     for i, (p, pts, _) in sorted(est.pendentes.items()):
-        prox = est.restantes(p, ctx.agora)
-        if p in trava and prox:
-            nota = f"se ainda não travou, trave até {dia_rel(ctx, prox[0].inicio)}"
+        t = trava.get(p)
+        prazo = prazo_trava(ctx, est, t) if t else None
+        if prazo:
+            onde = f"mova pro {est.slots[t.j]} e trave" if t.mover else "trave"
+            nota = f"se ainda não travou, {onde} até {dia_rel(ctx, prazo)}"
         else:
             nota = "travou? marque na enquete"
         L.append(f"❓ <code>{est.slots[i]}</code> {esc(ctx.name(p))} {n(pts)} <i>· {nota}</i>")
@@ -928,7 +986,7 @@ def main_with(args, config=None) -> int:
         L += linhas_substituicoes(ctx, est, subs_novas)
     if lembretes and not manda_esc:
         # a escalacao nova ja diz "mexa ate"; sem ela, o lembrete vai primeiro
-        L[1:1] = linhas_lembrete(ctx, lembretes, hoje)
+        L[1:1] = linhas_lembrete(ctx, est, lembretes, hoje, decs)
     if e.hoje and (manda_esc or not gate):
         L += linhas_plano_dia(ctx, est, e, mud, hoje, decs,
                               "Escalação de hoje (mudou)" if gate else "Escalação de hoje")

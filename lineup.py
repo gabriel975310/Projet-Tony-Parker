@@ -29,7 +29,10 @@ def starting_slots(roster_positions: list[str]) -> list[str]:
 
 
 def cabe(posicoes: list[str], slot: str) -> bool:
-    return bool(set(posicoes or []) & ELEGIVEIS.get(slot, set()))
+    """`=SG` nas posicoes e "ja esta no SG": vale so pra esse slot
+    (Context.posicoes)."""
+    ps = set(posicoes or [])
+    return bool(ps & ELEGIVEIS.get(slot, set())) or f"={slot}" in ps
 
 
 def flexibilidade(slot: str) -> int:

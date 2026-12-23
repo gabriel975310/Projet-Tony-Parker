@@ -22,6 +22,7 @@ import yaml
 
 from agenda import Agenda
 from clients import Sleeper
+from lineup import cabe
 from names import display_name, posicoes
 
 HERE = Path(__file__).resolve().parent
@@ -171,16 +172,24 @@ class Context:
     tz: ZoneInfo             # fuso das mensagens
     warnings: list[str] = field(default_factory=list)
     _cache: dict = field(default_factory=dict)
+    # {jogador: slot em que esta no Sleeper}, preenchido por semana.estado
+    no_slot: dict = field(default_factory=dict)
 
     # -- jogador -----------------------------------------------------------
     def name(self, pid: str) -> str:
         return display_name(self.pool.get(pid) or {"player_id": pid})
 
     def posicoes(self, pid: str) -> list[str]:
-        return posicoes(self.pool.get(pid) or {})
+        """As posicoes dele, mais o slot em que ele ja esta ("=SG") quando as
+        posicoes nao cobrem mais: o Sleeper muda a posicao no meio da
+        temporada e nao tira ninguem do lugar (o Maxey virou so PG e seguiu
+        no SG, 22/12/2026). Sem isso o bot mandava tirar."""
+        ps = posicoes(self.pool.get(pid) or {})
+        s = self.no_slot.get(pid)
+        return ps + [f"={s}"] if ps and s and not cabe(ps, s) else ps
 
     def pos(self, pid: str) -> str:
-        return "/".join(self.posicoes(pid))
+        return "/".join(posicoes(self.pool.get(pid) or {}))
 
     def team(self, pid: str) -> str:
         return (self.pool.get(pid) or {}).get("team") or ""

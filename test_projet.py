@@ -193,6 +193,117 @@ def test_nao_move_pro_slot_de_quem_esta_em_quadra():
     assert t.j == 1 and not t.mover
 
 
+def _noite_21_12():
+    """O elenco de 21/12/2026: nada travado, KAT no F, Camara no PF, os dois
+    (e mais cinco titulares) jogaram na mesma noite."""
+    pos = {"giddey": ["PG", "SG"], "maxey": ["PG"], "castle": ["PG", "SF", "SG"],
+           "mpj": ["PF", "SF"], "camara": ["PF", "SF", "SG"], "kat": ["C", "PF"],
+           "gafford": ["C"], "clingan": ["C"], "naw": ["PG", "SF", "SG"],
+           "black": ["PG", "SF", "SG"], "queen": ["C", "PF"], "acuff": ["PG", "SG"]}
+    mu = {"giddey": 27, "maxey": 27, "castle": 25, "mpj": 23, "camara": 17, "kat": 29,
+          "gafford": 16, "clingan": 20, "naw": 20, "black": 19, "queen": 23, "acuff": 17}
+    fut = {p: [_o(p, 2, mu[p]), _o(p, 4, mu[p])] for p in pos}
+    atual = ["giddey", "maxey", "castle", "mpj", "camara", "kat", "gafford", "clingan"]
+    placar = {"giddey": 36.0, "maxey": 17.5, "castle": 22.5, "mpj": 20.5, "camara": 11.0,
+              "kat": 45.0, "clingan": 12.0}
+    return pos, fut, atual, [(i, p, placar[p]) for i, p in enumerate(atual) if p in placar]
+
+
+def test_troca_de_lugar_com_titular_que_tambem_jogou():
+    """O PF do Camara (que passou) nao esta ocupado: os dois trocam. O bot
+    mandou travar o KAT no F (21/12/2026)."""
+    from lockin import depois_das_travas
+    pos, fut, atual, cands = _noite_21_12()
+    ds = decidir_travas(SLOTS, list(range(8)), fut, lambda p: pos[p], cands)
+    kat = next(t for t in ds if t.pid == "kat")
+    camara = next(t for t in ds if t.pid == "camara")
+    assert kat.travar and SLOTS[kat.j] in ("PF", "C") and not camara.travar
+    dep = depois_das_travas(SLOTS, list(range(8)), atual, ds, lambda p: pos[p])
+    # quem jogou continua escalado; so quem ainda nao jogou pode ir pro banco
+    assert dep[kat.j] == "kat" and {p for _, p, _ in cands} <= set(dep)
+    assert all(cabe(pos[p], SLOTS[i]) for i, p in enumerate(dep) if p and p != "maxey")
+
+
+def test_nenhuma_trava_no_flexivel_com_restrito_livre_em_noite_cheia():
+    """Todos os titulares jogaram na mesma noite, com slots ja travados e
+    slots em quadra: nenhuma trava fica num slot que podia ser trocado por
+    um mais restrito, e a troca nunca tira do time quem ainda decide."""
+    import random
+    from lockin import depois_das_travas, mais_restrito
+    rng = random.Random(11)
+    POS = ["PG", "SG", "SF", "PF", "C"]
+    travas = 0
+    for _ in range(60):
+        pos = {f"p{k}": list({rng.choice(POS), rng.choice(POS)}) for k in range(13)}
+        asg, _v = otimizar(SLOTS, list(pos), lambda p, i: rng.random() + 1, lambda p: pos[p])
+        ab = [i for i in range(8) if rng.random() < 0.85 and asg[i]]
+        quadra = {i for i in ab if rng.random() < 0.15}
+        fora = {asg[i] for i in range(8) if i not in ab}
+        fut = {p: [_o(p, d, rng.uniform(12, 32)) for d in sorted(rng.sample(range(1, 7), 2))]
+               for p in pos if p not in fora}
+        cands = [(i, asg[i], rng.uniform(10, 45)) for i in ab if i not in quadra]
+        ds = decidir_travas(SLOTS, ab, fut, lambda p: pos[p], cands, bloqueados=quadra)
+        usa = {t.j: t.pid for t in ds if t.travar}
+        travas += len(usa)
+        assert len(usa) == sum(t.travar for t in ds) and not set(usa) & quadra
+        dep = depois_das_travas(SLOTS, ab, asg, ds, lambda p: pos[p], quadra)
+        assert {p for p in dep if p} == {p for p in asg if p}
+        assert all(cabe(pos[p], SLOTS[i]) for i, p in enumerate(dep) if p)
+        resto = [t.pid for t in ds if not t.travar]
+        for j, p in usa.items():
+            for k in ab:
+                if k in usa or k in quadra or not cabe(pos[p], SLOTS[k]) \
+                        or not mais_restrito(SLOTS[k], SLOTS[j]):
+                    continue
+                # so vale ficar no flexivel se a troca deixasse alguem sem slot
+                sobra = [x for x in ab if x not in quadra and x != k and (x == j or x not in usa)]
+                a, _v = otimizar([SLOTS[x] for x in sobra], resto, lambda q, i: 1.0,
+                                 lambda q: pos[q])
+                assert sum(x is not None for x in a) < len(resto)
+    assert travas > 80
+
+
+def test_mensagem_da_troca_de_lugar_e_do_prazo():
+    """A mensagem diz pra onde vai cada um, e o prazo e o do dono do slot
+    quando ele joga antes."""
+    import re
+    import run_escalacao as r
+    pos, fut, atual, cands = _noite_21_12()
+    ds = decidir_travas(SLOTS, list(range(8)), fut, lambda p: pos[p], cands)
+    kat = next(t for t in ds if t.pid == "kat")
+    prox = {p: [SimpleNamespace(inicio=T0 + timedelta(days=d))] for p, d in
+            zip(pos, [2] * len(pos))}
+    prox["kat"] = [SimpleNamespace(inicio=T0 + timedelta(days=4))]
+    est = SimpleNamespace(slots=SLOTS, abertos=list(range(8)), atual=atual,
+                          em_andamento=lambda p, a: None, restantes=lambda p, a: prox[p],
+                          ultimo_encerrado=lambda p, a: None)
+    ctx = SimpleNamespace(agora=T0, tz=timezone.utc, cfg={}, name=lambda p: p.title(),
+                          posicoes=lambda p: pos[p], hora=lambda dt, f="": dt.strftime(f or "%H"))
+    dono = atual[kat.j]
+    assert r.prazo_trava(ctx, est, kat) == prox[dono][0].inicio
+    txt = re.sub("<[^>]+>", "", "\n".join(r.linhas_travas(ctx, est, ds)))
+    assert f"TRAVE Kat no {SLOTS[kat.j]}" in txt
+    assert f"mova do F pro {SLOTS[kat.j]}" in txt and f"{dono.title()} vai pro" in txt
+    # quem vai travar noutro slot nunca aparece como "tire"
+    assert r.sai_do_slot(ctx, est, "kat", ds).startswith("mova Kat pro")
+    assert r.sai_do_slot(ctx, est, "camara", ds) == "tire Camara"
+
+
+def test_quem_mudou_de_posicao_fica_no_slot_em_que_esta():
+    """O Maxey virou so PG e segue no SG: vale no SG, e em nenhum outro novo."""
+    from contexte import Context
+    ctx = Context(cfg={}, args=None, sl=None, agenda=None, season=2026, regras={},
+                  agora=T0, tz=timezone.utc,
+                  pool={"m": {"fantasy_positions": ["PG"]}, "c": {"fantasy_positions": ["C"]}},
+                  no_slot={"m": "SG", "c": "F"})
+    assert cabe(ctx.posicoes("m"), "SG") and cabe(ctx.posicoes("m"), "PG")
+    assert not cabe(ctx.posicoes("m"), "SF") and ctx.pos("m") == "PG"
+    assert cabe(ctx.posicoes("c"), "F") and not cabe(ctx.posicoes("c"), "PF")
+    e = escalar_dia(["PG", "SG"], [0, 1], {}, {"m": _o("m", 0, 25)}, {}, ctx.posicoes,
+                    [None, "m"], remanejar=2.0)
+    assert e.lineup == [None, "m"]
+
+
 def _cenario_espera():
     """A fez o placar no G e so joga de novo sabado. B (variancia alta) joga
     amanha no UTIL; C joga qua e qui. Se B explodir e fechar o UTIL, o G

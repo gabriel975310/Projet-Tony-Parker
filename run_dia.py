@@ -56,7 +56,7 @@ def proximo_dia(ctx, est) -> str | None:
                 for j in est.restantes(p, ctx.agora)), default=None)
 
 
-def sem_jogo_hoje(ctx, dia, mud, hoje, segurados=()) -> list[str]:
+def sem_jogo_hoje(ctx, est, dia, mud, hoje, segurados=(), decs=()) -> list[str]:
     """Dia sem jogo seu: so o proximo dia de jogo e se a escalacao ja serve."""
     if not dia or not hoje:
         return ["", "😴 <b>Nenhum jogo seu até o fim da semana.</b>"]
@@ -72,7 +72,7 @@ def sem_jogo_hoje(ctx, dia, mud, hoje, segurados=()) -> list[str]:
     L.append("")
     ate = f"até {ctx.hora(prazo, '%H:%M')}" if prazo else "antes do jogo"
     L.append(f"🔄 Pra {quando}, mexa {ate}:")
-    L += linhas_mudancas(ctx, mud, hoje, segurados)
+    L += linhas_mudancas(ctx, est, mud, hoje, segurados, decs)
     L.append("")
     L.append("<i>Sem pressa: no dia eu mando a escalação completa de novo.</i>")
     return L
@@ -300,7 +300,7 @@ def main_with(args, config=None) -> int:
     if jogo_hoje:
         L += linhas_plano_dia(ctx, alvo, e, mud, hoje_op, decs)
     elif est.abertos:
-        L += sem_jogo_hoje(ctx, dia, mud, hoje_op, set(e.segurados.values()))
+        L += sem_jogo_hoje(ctx, est, dia, mud, hoje_op, set(e.segurados.values()), decs)
 
     # Adds e claims vem no fim da noite; aqui so se a da noite nao saiu
     ontem = (date.fromisoformat(hoje_et(ctx.agora)) - timedelta(days=1)).isoformat()

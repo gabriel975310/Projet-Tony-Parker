@@ -147,6 +147,7 @@ def estado(ctx) -> Estado:
     slots = starting_slots(ctx.sl.roster_positions())
     atual = [(p if p and p != "0" else None) for p in (roster.get("starters") or [])]
     atual = (atual + [None] * len(slots))[:len(slots)]
+    ctx.no_slot = {p: s for p, s in zip(atual, slots) if p}
     elenco = [p for p in ativos(roster) if ctx.posicoes(p)]
     ir = list(roster.get("reserve") or [])
 
