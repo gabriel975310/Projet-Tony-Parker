@@ -37,7 +37,8 @@ from pathlib import Path
 from dados import b2b, taxa_carga
 from names import posicoes
 from previsao_jogo import grupo_pos, indices, prever
-from previsao_waiver import MIN_JOGOS, TETO, prever as prever_horizonte
+from previsao_waiver import MIN_JOGOS, MIN_MINUTOS_VOLTA, TETO, sem_lesao
+from previsao_waiver import prever as prever_horizonte
 
 HERE = Path(__file__).resolve().parent
 
@@ -443,6 +444,16 @@ class Modelo:
         if len(no_time) < MIN_JOGOS or not datas:
             return None
         jogou = {j.data for j in no_time}
+        prox = next((d for d in sorted(self.datas_time.get(time) or ()) if d >= hoje), None)
+        sp = self.proj_jogo.get((pid, prox)) if prox else None
+        if _media([j.min for j in js[-15:]]) >= MIN_MINUTOS_VOLTA:
+            # os jogos perdidos por lesao nao dizem que ele vai seguir faltando
+            # (as semanas antes da volta ja sao descontadas pelo prazo)
+            st = self.status(pid)
+            volta = bool((self.lesoes.get(pid) or {}).get("retorno")
+                         or (st and st not in FORA)
+                         or (not st and sp and sp.get("min", 0) > 0))
+            datas = sem_lesao(datas, jogou, volta)
         ult10 = datas[-10:]
         pres10 = sum(d in jogou for d in ult10) / len(ult10)
         desde = [d for d in datas if d >= no_time[0].data]
@@ -451,8 +462,6 @@ class Modelo:
         S = _media(fp)
         if S * pres10 > TETO:
             return None
-        prox = next((d for d in sorted(self.datas_time.get(time) or ()) if d >= hoje), None)
-        sp = self.proj_jogo.get((pid, prox)) if prox else None
         ant = self.anterior.get(pid) or []
         v = prever_horizonte(S, _media(fp[-5:]), _media(fp[-10:]), self.base(pid)["mu"],
                              pres10, pres, sp["fp"] if sp else None,

@@ -1058,6 +1058,29 @@ def test_horizonte_do_waiver_puxa_o_quente_pra_media():
     assert m2.horizonte("1") is None
 
 
+def test_horizonte_de_quem_volta_de_lesao_ignora_a_sequencia_de_faltas():
+    # Caleb Wilson, 25/12/2026: fora desde 08/11, volta no dia seguinte, e o
+    # horizonte caia pra um terco da media (o bot mandaria dispensar ele)
+    from modelo import Modelo
+    datas = [f"2025-11-{k + 1:02d}" for k in range(28)]
+
+    def h(jogou, minutos=32, hoje="2025-11-21", **kw):
+        js = [SimpleNamespace(min=minutos, fp=18, data=datas[k], team="X") for k in jogou]
+        return Modelo({"1": js}, {}, {}, {}, {"1": dict({"team": "X"}, **kw.pop("pool", {}))},
+                      P=carregar_params(), datas_time={"X": datas}, hoje=hoje, **kw).horizonte("1")
+
+    inteiro = h(range(20))
+    fora = range(9)                                     # perdeu os 11 ultimos
+    assert h(fora) < inteiro / 2                        # sem sinal de volta: como era
+    assert abs(h(fora, pool={"injury_status": "DTD"}) - inteiro) < 0.1
+    assert abs(h(fora, lesoes={"1": {"retorno": "2025-11-22"}}) - inteiro) < 0.1
+    # ja voltou e fez 3 jogos: a lesao segue fora da conta
+    assert abs(h([*range(9), 17, 18, 19]) - inteiro) < 0.1
+    # reserva de poucos minutos, ou faltas avulsas: nada muda
+    assert h(fora, minutos=12, pool={"injury_status": "DTD"}) < inteiro / 2
+    assert h([k for k in range(20) if k not in (12, 15, 16)]) < inteiro - 0.1
+
+
 def test_minha_vez_com_reversao_na_terceira_rodada():
     from run_draft import minha_vez
     ctx = SimpleNamespace(sl=SimpleNamespace(user_id="u"))

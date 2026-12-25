@@ -30,6 +30,14 @@ garantida); o ganho firme e parar de superestimar quem esta quente.
 So vale pra quem esta na faixa medida: 5+ jogos no time e ate 20 pts por
 jogo do time. Acima disso (titulares de verdade) o bot segue no modelo do
 proximo jogo.
+
+VOLTA DE LESAO: a presenca recente conta os jogos perdidos como se ele fosse
+seguir faltando. Medido em 574 voltas de 2021-2025 (5+ jogos seguidos fora,
+20+ minutos; pts por jogo do time nos 20 jogos a partir da volta): o previsto
+saia 2,4 abaixo do realizado. Sem a sequencia de faltas na conta (`sem_lesao`)
+sai 1,2 acima, e o erro medio cai de 5,0 pra 4,2, menor nas cinco temporadas;
+com 3 e 6 jogos ja feitos desde a volta tambem melhora. Abaixo de 20 minutos
+nao ha ganho claro (muitos so perderam o lugar): fica como era.
 """
 
 from __future__ import annotations
@@ -48,6 +56,8 @@ COEF = {
     "pres": 1.8037,     # idem, desde o primeiro jogo dele no time
 }
 MIN_JOGOS = 5
+MIN_FALTAS = 5          # faltas seguidas que contam como lesao, nao descanso
+MIN_MINUTOS_VOLTA = 20.0
 TETO = 20.0             # media x presenca acima disso: fora da faixa medida
 # O livre que o bot escolhe (o melhor de muitos) rende menos que o previsto:
 # na liga em 2024-2025 (15 mil pares livre x um dos 3 piores do elenco, 20
@@ -55,6 +65,29 @@ TETO = 20.0             # media x presenca acima disso: fora da faixa medida
 # menos que o previsto e quem sai, 0,36; no par, realizado ~ -1,1 + 1,07 x
 # previsto. O ganho de add e de claim desconta isto por semana.
 VIES_LIVRE = 1.0
+
+
+def sem_lesao(datas: list[str], jogou: set[str], volta: bool) -> list[str]:
+    """`datas` (jogos do time ate ontem, em ordem) sem a ultima sequencia de
+    MIN_FALTAS+ faltas, se ela ainda pega os ultimos 10 jogos. Sequencia que
+    nao acabou so sai com `volta`: ha sinal de que ele esta voltando."""
+    fim = len(datas)
+    while fim > 0:
+        if datas[fim - 1] in jogou:
+            fim -= 1
+            continue
+        ini = fim
+        while ini > 0 and datas[ini - 1] not in jogou:
+            ini -= 1
+        if ini == 0:            # antes da estreia dele no time: nao e lesao
+            return datas
+        if fim - ini >= MIN_FALTAS:
+            aberta = fim == len(datas)
+            if (aberta and not volta) or fim <= len(datas) - 10:
+                return datas
+            return datas[:ini] + datas[fim:]
+        fim = ini
+    return datas
 
 
 def prever(S: float, R5: float, R10: float, mu: float, pres10: float, pres: float,
